@@ -56,6 +56,7 @@ class SteamUser extends SteamUserTwoFactor {
 		this._reloadLicenseInfo = false;
 		this._licenseInfoRetryAttempts = 0;
 		this._licenseInfoRunId = 0;
+		this._licenseInfoPackageIds = null;
 		this._gettingChangelistUpdate = false;
 		this.picsCache = {
 			changenumber: 0,
@@ -92,8 +93,9 @@ class SteamUser extends SteamUserTwoFactor {
 			this.storage = new FileManager(this.options.dataDirectory);
 		}
 
+		this._changenumberLoaded = Promise.resolve();
 		if (this.options.savePicsCache) {
-			this._readFile('changenumber.txt').then((changenumber) => {
+			this._changenumberLoaded = this._readFile('changenumber.txt').then((changenumber) => {
 				if (changenumber) {
 					let parsed = parseInt(changenumber.toString('utf8').trim(), 10);
 					if (isFinite(parsed)) {

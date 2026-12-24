@@ -202,7 +202,9 @@ class SteamUserApps extends SteamUserAppAuth {
 		try {
 			return await this._saveFiles(toSave);
 		} catch (ex) {
-			this.emit('debug', `Error saving PICS cache to disk: ${ex.message}`);
+			let message = `Error saving PICS cache to disk: ${ex.message}`;
+			this.emit('debug', message);
+			this._warnOnce(message);
 			return [];
 		}
 	}
@@ -561,7 +563,14 @@ class SteamUserApps extends SteamUserAppAuth {
 					}
 
 					for (let app of rawResult.apps) {
-						let data = parsePICSApp(app);
+						// A single malformed app shouldn't abort the entire product info request
+						let data;
+						try {
+							data = parsePICSApp(app);
+						} catch (ex) {
+							this.emit('debug', `Error parsing app ${app.appid} info: ${ex.message}`);
+							continue;
+						}
 
 						if (cache) {
 							if ((!cache.apps[app.appid] && requestType == PICSRequestType.Changelist) || (cache.apps[app.appid] && cache.apps[app.appid].changenumber != data.changenumber)) {
@@ -575,7 +584,14 @@ class SteamUserApps extends SteamUserAppAuth {
 					}
 
 					for (let pkg of rawResult.packages) {
-						let data = parsePICSPackage(pkg);
+						// A single malformed package shouldn't abort the entire product info request
+						let data;
+						try {
+							data = parsePICSPackage(pkg);
+						} catch (ex) {
+							this.emit('debug', `Error parsing package ${pkg.packageid} info: ${ex.message}`);
+							continue;
+						}
 
 						if (cache) {
 							if ((!cache.packages[pkg.packageid] && requestType == PICSRequestType.Changelist) || (cache.packages[pkg.packageid] && cache.packages[pkg.packageid].changenumber != data.changenumber)) {
@@ -585,7 +601,7 @@ class SteamUserApps extends SteamUserAppAuth {
 
 							// Request info for all the apps in this package, if this request didn't originate from the license list or changelist, because then we'll first process all packages before requesting all package contents
 							if (requestType != PICSRequestType.Licenses && requestType != PICSRequestType.Changelist) {
-								let pkgAppids = (data.packageinfo || {}).appids || [];
+								let pkgAppids = ((data.packageinfo || {}).appids || []).filter(appid => !cache.apps[appid]);
 								if (pkgAppids.length > 0) {
 									this.getProductInfo(pkgAppids, [], false, null, PICSRequestType.PackageContents).catch(() => { });
 								}
@@ -1042,6 +1058,11 @@ class SteamUserApps extends SteamUserAppAuth {
 		this._gettingChangelistUpdate = true;
 
 		try {
+			// Make sure we've finished loading the saved changenumber from disk before asking Steam for changes
+			if (this._changenumberLoaded) {
+				await this._changenumberLoaded;
+			}
+
 			let result = null;
 			try {
 				result = await this.getProductChanges(this.picsCache.changenumber);
@@ -1086,10 +1107,7 @@ class SteamUserApps extends SteamUserAppAuth {
 			this.emit('changelist', currentChangeNumber, appChanges, packageChanges);
 
 			let { appTokens, packageTokens } = result;
-			cache.changenumber = currentChangeNumber;
-			if (this.options.savePicsCache) {
-				this._saveFile('changenumber.txt', currentChangeNumber);
-			}
+			let failed = false;
 
 			ourApps = ourApps.map((appid) => {
 				let token = appTokens[appid];
@@ -1105,6 +1123,7 @@ class SteamUserApps extends SteamUserAppAuth {
 			// object with a "packages" key, or the destructure below throws (since it can't destructure undefined).
 			let { packages } = await this.getProductInfo(ourApps, ourPackages, false, null, PICSRequestType.Changelist).catch((ex) => {
 				this.emit('debug', `Error retrieving product info for changelist packages: ${ex.message}`);
+				failed = true;
 				return { packages: {} };
 			});
 
@@ -1123,6 +1142,17 @@ class SteamUserApps extends SteamUserAppAuth {
 					await this.getProductInfo(Array.from(appidSet), [], true, undefined, PICSRequestType.Changelist);
 				} catch (ex) {
 					this.emit('debug', `Error retrieving product info of changed apps: ${ex.message}`);
+					failed = true;
+				}
+			}
+
+			// Only advance the saved changenumber once we've actually fetched the changed product info.
+			// Otherwise a transient failure (e.g. a timeout) permanently skips those changes, since the
+			// next update will only ask for changes after the new changenumber.
+			if (!failed) {
+				cache.changenumber = currentChangeNumber;
+				if (this.options.savePicsCache) {
+					this._saveFile('changenumber.txt', currentChangeNumber);
 				}
 			}
 		} finally {
@@ -1228,42 +1258,86 @@ class SteamUserApps extends SteamUserAppAuth {
 		this._reloadLicenseInfo = false;
 		this._clearLicenseInfoRetryTimer();
 		let runId = ++this._licenseInfoRunId;
+		let succeeded = false;
 
 		try {
-			// Get all owned license id's
-			let packageids = this.steamID.type == SteamID.Type.ANON_USER
-				? [ANONYMOUS_DEDICATED_SERVER_COMP]
-				: this.licenses.map(license => license.package_id);
+			for (let catchUpAttempts = 0; ; catchUpAttempts++) {
+				// Get all owned license id's
+				let allPackageIds = this.steamID.type == SteamID.Type.ANON_USER
+					? [ANONYMOUS_DEDICATED_SERVER_COMP]
+					: this.licenses.map(license => license.package_id);
 
-			let { packages } = await this.getProductInfo([], packageids, true, undefined, PICSRequestType.Licenses);
-
-			if (this._licenseInfoRunId !== runId || !this.steamID || this._reloadLicenseInfo) {
-				return;
-			}
-
-			// Request info for all the apps in these packages, and only after all packages have been processed
-			let appidSet = new Set();
-
-			for (let pkgid in packages) {
-				for (let appid of ((packages[pkgid].packageinfo || {}).appids || [])) {
-					appidSet.add(appid);
+				// Only fetch packages we haven't loaded yet (or that are missing from the cache). Re-checking
+				// every owned package on every license list update is prohibitively slow for accounts with a
+				// very large number of licenses, and caused ownershipCached to be starved whenever the
+				// license list changed during a load.
+				let packageids = allPackageIds;
+				if (this._licenseInfoPackageIds instanceof Set) {
+					packageids = allPackageIds.filter(packageid => !this._licenseInfoPackageIds.has(packageid) || !this.picsCache.packages || !this.picsCache.packages[packageid]);
 				}
-			}
 
-			await this.getProductInfo(Array.from(appidSet), [], true, undefined, PICSRequestType.PackageContents);
+				let packages = {};
+				if (packageids.length > 0) {
+					let result = await this.getProductInfo([], packageids, true, undefined, PICSRequestType.Licenses);
+					packages = result.packages;
 
-			if (this._licenseInfoRunId !== runId || !this.steamID) {
-				return;
-			}
+					if (this._licenseInfoRunId !== runId || !this.steamID) {
+						return;
+					}
+				}
 
-			// If licenses changed while we were loading, let the finally block reload for the updated
-			// license list before emitting ownershipCached so listeners never see uncached packages.
-			if (this._reloadLicenseInfo) {
-				return;
+				// Request info for all the apps in these packages, and only after all packages have been processed
+				let appidSet = new Set();
+
+				for (let pkgid in packages) {
+					for (let appid of ((packages[pkgid].packageinfo || {}).appids || [])) {
+						if (!this.picsCache.apps || !this.picsCache.apps[appid]) {
+							appidSet.add(appid);
+						}
+					}
+				}
+
+				// Also catch up on apps belonging to packages we already had cached, in case a previous
+				// load was interrupted after caching packages but before caching their apps.
+				if (this._licenseInfoPackageIds instanceof Set) {
+					for (let packageid of allPackageIds) {
+						if (!this._licenseInfoPackageIds.has(packageid)) {
+							continue;
+						}
+						let cachedPkg = this.picsCache.packages && this.picsCache.packages[packageid];
+						for (let appid of ((cachedPkg && cachedPkg.packageinfo || {}).appids || [])) {
+							if (!this.picsCache.apps || !this.picsCache.apps[appid]) {
+								appidSet.add(appid);
+							}
+						}
+					}
+				}
+
+				if (appidSet.size > 0) {
+					await this.getProductInfo(Array.from(appidSet), [], true, undefined, PICSRequestType.PackageContents);
+
+					if (this._licenseInfoRunId !== runId || !this.steamID) {
+						return;
+					}
+				}
+
+				this._licenseInfoPackageIds = new Set(allPackageIds);
+
+				// If the license list changed while we were loading, catch up on the packages that
+				// were added before emitting. After the initial load this is incremental so it
+				// converges quickly. Cap it so a constant stream of new licenses can't indefinitely
+				// delay ownershipCached.
+				if (this._reloadLicenseInfo && catchUpAttempts < 10) {
+					this._reloadLicenseInfo = false;
+					continue;
+				}
+
+				break;
 			}
 
 			this.picsCache.ownershipModified = Date.now();
 			this._licenseInfoRetryAttempts = 0;
+			succeeded = true;
 
 			/**
 			 * @event SteamUser#appOwnershipCached
@@ -1293,7 +1367,7 @@ class SteamUserApps extends SteamUserAppAuth {
 		} finally {
 			if (this._licenseInfoRunId === runId) {
 				this._loadingLicenseInfo = false;
-				if (this._reloadLicenseInfo && this.options.enablePicsCache && this.steamID) {
+				if (this._reloadLicenseInfo && succeeded && this.options.enablePicsCache && this.steamID) {
 					this._reloadLicenseInfo = false;
 					this._getLicenseInfo();
 				}
@@ -1661,7 +1735,7 @@ SteamUserBase.prototype._handlerManager.add(EMsg.ClientPlayingSessionState, func
 
 function parsePICSApp(app) {
 	let appinfo = null;
-	if (app.buffer) {
+	if (app.buffer && app.buffer.length > 0) {
 		let appInfoVdf = app.buffer.toString('utf8');
 		// It seems that Steam appends a NUL byte. Unsure if this is universal or not, but to make sure
 		// that things work regardless of whether there's a NUL byte at the end, just remove it if it's there.
@@ -1680,7 +1754,7 @@ function parsePICSApp(app) {
 
 function parsePICSPackage(pkg) {
 	let packageinfo = null;
-	if (pkg.buffer) {
+	if (pkg.buffer && pkg.buffer.length > 0) {
 		let parsed = BinaryKVParser.parse(pkg.buffer);
 		packageinfo = parsed ? parsed[pkg.packageid] || null : null;
 	}

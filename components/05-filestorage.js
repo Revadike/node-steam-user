@@ -24,10 +24,24 @@ class SteamUserFileStorage extends SteamUserUtility {
 	 */
 	async _saveFiles(files) {
 		if (!this.storage) {
-			return Promise.reject(new Error('Storage system disabled'));
+			throw new Error('Storage system disabled');
 		}
 
-		return await this.storage.saveFiles(files);
+		// Save each file independently so one failed write can't prevent the rest of the batch from being saved
+		let errors = [];
+		await Promise.all(Object.keys(files).map(async (filename) => {
+			try {
+				await this.storage.saveFile(filename, files[filename]);
+			} catch (ex) {
+				errors.push(ex);
+			}
+		}));
+
+		if (errors.length > 0) {
+			throw errors[0];
+		}
+
+		return [];
 	}
 
 	/**
@@ -43,7 +57,10 @@ class SteamUserFileStorage extends SteamUserUtility {
 				content = await this.storage.readFile(filename);
 			}
 		} catch (ex) {
-			this.emit('debug', `Error reading file ${filename}: ${ex.message}`);
+			// Missing files are expected (e.g. no machine auth token or depot key cached yet)
+			if (ex.code != 'ENOENT') {
+				this.emit('debug', `Error reading file ${filename}: ${ex.message}`);
+			}
 		}
 
 		return content;
